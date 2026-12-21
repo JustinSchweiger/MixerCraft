@@ -232,7 +232,42 @@ pub struct Hotkey {
     /// Key combination such as `"Ctrl+Alt+M"`.
     pub keys: String,
     pub mode: HotkeyMode,
+    /// The (first) thing the shortcut does.
     pub action: HotkeyAction,
+    /// Further actions, run after `action` at the same moment. Engines
+    /// without [`HotkeysStatus::multi_action`] ignore them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more_actions: Vec<HotkeyAction>,
+}
+
+impl Hotkey {
+    /// A shortcut running `actions` in order; `None` if there are none.
+    #[must_use]
+    pub fn new(id: u32, keys: String, mode: HotkeyMode, actions: Vec<HotkeyAction>) -> Option<Self> {
+        let mut actions = actions.into_iter();
+        let action = actions.next()?;
+        Some(Self { id, keys, mode, action, more_actions: actions.collect() })
+    }
+
+    /// Everything the shortcut does, in order.
+    pub fn actions(&self) -> impl Iterator<Item = &HotkeyAction> {
+        std::iter::once(&self.action).chain(&self.more_actions)
+    }
+
+    /// Whether an engine must report [`HotkeysStatus::multi_action`] to run
+    /// this shortcut as described.
+    #[must_use]
+    pub fn needs_multi_action(&self) -> bool {
+        !self.more_actions.is_empty()
+            || !matches!(
+                self.action,
+                HotkeyAction::StripMute { switch: HotkeySwitch::Toggle, .. }
+                    | HotkeyAction::StripSolo { switch: HotkeySwitch::Toggle, .. }
+                    | HotkeyAction::BusMute { switch: HotkeySwitch::Toggle, .. }
+                    | HotkeyAction::StripGain { .. }
+                    | HotkeyAction::BusGain { .. }
+            )
+    }
 }
 
 /// How a shortcut acts.
@@ -242,38 +277,92 @@ pub enum HotkeyMode {
     /// Each press switches.
     #[default]
     Toggle,
-    /// Switches while held and back on release (push-to-talk on a muted
-    /// strip, push-to-mute on an open one). Gain steps ignore it.
+    /// Acts while held and restores what it changed on release (push-to-talk
+    /// on a muted strip, push-to-mute on an open one). Gain steps and device
+    /// changes are not taken back.
     Hold,
 }
 
-/// What a shortcut does (strips and buses by index, like other requests).
+/// How a shortcut changes something that is on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeySwitch {
+    /// To the other state.
+    #[default]
+    Toggle,
+    /// On (muted, soloed, connected), whatever it was.
+    On,
+    /// Off, whatever it was.
+    Off,
+}
+
+impl HotkeySwitch {
+    fn is_toggle(&self) -> bool {
+        *self == Self::Toggle
+    }
+}
+
+/// One thing a shortcut does (strips and buses by index, like other
+/// requests).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HotkeyAction {
     StripMute {
         strip: u16,
+        #[serde(default, skip_serializing_if = "HotkeySwitch::is_toggle")]
+        switch: HotkeySwitch,
     },
     StripSolo {
         strip: u16,
+        #[serde(default, skip_serializing_if = "HotkeySwitch::is_toggle")]
+        switch: HotkeySwitch,
     },
     /// Moves the fader by `step_db` (±0.5 to ±24).
     StripGain {
         strip: u16,
         step_db: f32,
     },
+    /// Sets the fader to `db`.
+    StripLevel {
+        strip: u16,
+        db: f32,
+    },
+    /// Chooses the capture device feeding the strip.
+    StripDevice {
+        strip: u16,
+        choice: DeviceChoice,
+    },
+    /// Connects or disconnects a strip and a bus.
+    Route {
+        strip: u16,
+        bus: u16,
+        #[serde(default, skip_serializing_if = "HotkeySwitch::is_toggle")]
+        switch: HotkeySwitch,
+    },
     BusMute {
         bus: u16,
+        #[serde(default, skip_serializing_if = "HotkeySwitch::is_toggle")]
+        switch: HotkeySwitch,
     },
     BusGain {
         bus: u16,
         step_db: f32,
     },
+    /// Sets the bus fader to `db`.
+    BusLevel {
+        bus: u16,
+        db: f32,
+    },
+    /// Chooses the playback device the bus feeds.
+    BusDevice {
+        bus: u16,
+        choice: DeviceChoice,
+    },
 }
 
 impl Default for HotkeyAction {
     fn default() -> Self {
-        Self::StripMute { strip: 0 }
+        Self::StripMute { strip: 0, switch: HotkeySwitch::Toggle }
     }
 }
 
@@ -314,6 +403,10 @@ pub struct HotkeysStatus {
     pub note: String,
     pub bindings: Vec<HotkeyStatus>,
     pub feedback: HotkeyFeedback,
+    /// Shortcuts run several actions, with explicit on/off, levels, routes
+    /// and devices, and volume and media keys can be bound. `false`: the
+    /// engine predates that and would ignore or refuse it.
+    pub multi_action: bool,
 }
 
 /// State of one opened device stream.
@@ -966,7 +1059,9 @@ mod tests {
             keys: "Ctrl+Alt+M".into(),
             mode: HotkeyMode::Hold,
             action: HotkeyAction::BusGain { bus: 1, step_db: -3.0 },
+            more_actions: Vec::new(),
         };
+        assert!(!hotkey.needs_multi_action());
         let json = serde_json::to_string(&Request::SetHotkey { hotkey }).unwrap();
         assert_eq!(
             json,
@@ -983,6 +1078,31 @@ mod tests {
         .unwrap();
         let Request::SetHotkey { hotkey } = r else { panic!() };
         assert_eq!((hotkey.id, hotkey.mode), (0, HotkeyMode::Toggle), "defaults for omitted fields");
+        assert_eq!(hotkey.action, HotkeyAction::StripMute { strip: 2, switch: HotkeySwitch::Toggle });
+        assert!(!hotkey.needs_multi_action());
+        let json = serde_json::to_string(&hotkey.action).unwrap();
+        assert_eq!(json, r#"{"kind":"strip_mute","strip":2}"#, "unchanged for older engines");
+    }
+
+    #[test]
+    fn multi_action_hotkeys_have_a_stable_wire_format() {
+        let actions = vec![
+            HotkeyAction::StripMute { strip: 0, switch: HotkeySwitch::On },
+            HotkeyAction::Route { strip: 1, bus: 0, switch: HotkeySwitch::Off },
+            HotkeyAction::BusDevice { bus: 1, choice: DeviceChoice::Default },
+        ];
+        let hotkey = Hotkey::new(0, "VolumeMute".into(), HotkeyMode::Toggle, actions.clone()).unwrap();
+        assert!(hotkey.needs_multi_action());
+        assert_eq!(hotkey.actions().cloned().collect::<Vec<_>>(), actions);
+        let json = serde_json::to_string(&hotkey).unwrap();
+        assert_eq!(
+            json,
+            r#"{"id":0,"keys":"VolumeMute","mode":"toggle","action":{"kind":"strip_mute","strip":0,"switch":"on"},"more_actions":[{"kind":"route","strip":1,"bus":0,"switch":"off"},{"kind":"bus_device","bus":1,"choice":{"kind":"default"}}]}"#
+        );
+        assert_eq!(serde_json::from_str::<Hotkey>(&json).unwrap(), hotkey);
+        assert_eq!(Hotkey::new(0, "F13".into(), HotkeyMode::Toggle, Vec::new()), None);
+        // Older engines do not report the ability.
+        assert!(!serde_json::from_str::<HotkeysStatus>(r#"{"available":true}"#).unwrap().multi_action);
     }
 
     #[test]

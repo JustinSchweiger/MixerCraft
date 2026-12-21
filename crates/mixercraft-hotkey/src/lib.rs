@@ -13,6 +13,9 @@
 //! # Platforms
 //! Windows: `RegisterHotKey` on a dedicated message-loop thread; release is
 //! detected by polling `GetAsyncKeyState` every 15 ms while a hotkey is held.
+//! Volume and media keys work like any other key; volume knobs and rotary
+//! encoders send one volume key press per step, and presses that follow each
+//! other faster than the poll are all reported.
 //! Recording uses a low-level keyboard hook that exists only while
 //! [`capture`] runs. Other platforms: [`Error::Unsupported`] (see
 //! `docs/feature-matrix.md`).
@@ -152,6 +155,13 @@ const KEYS: &[(&str, u16)] = &[
     ("Down", 0x28),
     ("Pause", 0x13),
     ("ScrollLock", 0x91),
+    ("VolumeUp", 0xAF),
+    ("VolumeDown", 0xAE),
+    ("VolumeMute", 0xAD),
+    ("MediaPlayPause", 0xB3),
+    ("MediaNext", 0xB0),
+    ("MediaPrevious", 0xB1),
+    ("MediaStop", 0xB2),
 ];
 
 /// Other spellings accepted when parsing (lower case).
@@ -180,6 +190,14 @@ const ALIASES: &[(&str, &str)] = &[
     ("num-", "NumSubtract"),
     ("num.", "NumDecimal"),
     ("num/", "NumDivide"),
+    ("volup", "VolumeUp"),
+    ("voldown", "VolumeDown"),
+    ("volmute", "VolumeMute"),
+    ("playpause", "MediaPlayPause"),
+    ("mediaplay", "MediaPlayPause"),
+    ("medianexttrack", "MediaNext"),
+    ("mediaprev", "MediaPrevious"),
+    ("mediaprevtrack", "MediaPrevious"),
 ];
 
 impl Key {
@@ -227,6 +245,21 @@ impl Key {
             || n.starts_with("Num")
             || n == "Pause"
             || n == "ScrollLock"
+            || self.is_media()
+    }
+
+    /// Volume and media keys. Bound alone they no longer reach Windows (the
+    /// system volume) or media players while the binding is registered.
+    #[must_use]
+    pub fn is_media(self) -> bool {
+        self.name().starts_with("Volume") || self.name().starts_with("Media")
+    }
+
+    /// Volume up and down: keyboards repeat them while held, and users
+    /// expect the volume to keep moving.
+    #[must_use]
+    pub fn is_volume_step(self) -> bool {
+        matches!(self.name(), "VolumeUp" | "VolumeDown")
     }
 }
 
@@ -260,7 +293,7 @@ impl Combo {
         } else {
             Err(format!(
                 "{self} would take the key away from every other application; add Ctrl, Alt or Win, \
-                 or use F13-F24, Pause, ScrollLock or a numpad key"
+                 or use F13-F24, Pause, ScrollLock, a numpad, volume or media key"
             ))
         }
     }
@@ -315,6 +348,17 @@ impl FromStr for Combo {
     }
 }
 
+/// A hotkey to register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Binding {
+    /// Reported in [`Event::id`].
+    pub id: u32,
+    pub combo: Combo,
+    /// Report keyboard auto-repeat as further presses while the keys are
+    /// held (no release in between).
+    pub repeat: bool,
+}
+
 /// A hotkey was pressed or released.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Event {
@@ -356,14 +400,14 @@ impl Listener {
     /// Replaces all registered hotkeys with `bindings` and reports for each
     /// whether it is active.
     #[must_use]
-    pub fn register(&self, bindings: &[(u32, Combo)]) -> Vec<Registration> {
+    pub fn register(&self, bindings: &[Binding]) -> Vec<Registration> {
         #[cfg(windows)]
         {
             self.inner.register(bindings)
         }
         #[cfg(not(windows))]
         {
-            bindings.iter().map(|(id, _)| (*id, Err(Error::Unsupported.to_string()))).collect()
+            bindings.iter().map(|b| (b.id, Err(Error::Unsupported.to_string()))).collect()
         }
     }
 }
@@ -401,6 +445,8 @@ mod tests {
         assert_eq!("f13".parse::<Combo>().unwrap().to_string(), "F13");
         assert_eq!("Ctrl+Esc".parse::<Combo>().unwrap().key.name(), "Escape");
         assert_eq!("Ctrl+Num+".parse::<Combo>().unwrap().to_string(), "Ctrl+NumAdd");
+        assert_eq!("volup".parse::<Combo>().unwrap().to_string(), "VolumeUp");
+        assert_eq!("ctrl+volumedown".parse::<Combo>().unwrap().to_string(), "Ctrl+VolumeDown");
         assert_eq!("Num+".parse::<Combo>().unwrap().to_string(), "NumAdd");
         for c in ["Ctrl+Alt+M", "F24", "Alt+Shift+PageDown", "Win+0"] {
             assert_eq!(c.parse::<Combo>().unwrap().to_string(), c, "roundtrip");
@@ -426,7 +472,17 @@ mod tests {
         assert!(ok("F13"));
         assert!(ok("Pause"));
         assert!(ok("Num7"));
+        assert!(ok("VolumeUp"));
+        assert!(ok("MediaPlayPause"));
         assert!(!Key::from_name("F").unwrap().standalone(), "the letter F is not a function key");
+    }
+
+    #[test]
+    fn media_keys_are_recognised() {
+        let media: Vec<&str> = Key::all().filter(|k| k.is_media()).map(Key::name).collect();
+        assert_eq!(media.len(), 7, "{media:?}");
+        let steps: Vec<&str> = Key::all().filter(|k| k.is_volume_step()).map(Key::name).collect();
+        assert_eq!(steps, ["VolumeUp", "VolumeDown"]);
     }
 
     #[test]

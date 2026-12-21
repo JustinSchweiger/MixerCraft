@@ -219,7 +219,9 @@ enum RepairCmd {
 enum HotkeyCmd {
     /// List the shortcuts and whether they are active.
     List,
-    /// Add a shortcut, e.g. `mixercraft hotkey add Ctrl+Alt+M strip-mute 2`.
+    /// Add a shortcut, e.g. `mixercraft hotkey add Ctrl+Alt+M strip-mute 2`,
+    /// `hotkey add VolumeUp bus-gain 0 1` or, with several actions,
+    /// `hotkey add F13 strip-mute 0 on --then "strip-mute 1 off"`.
     Add(HotkeySpec),
     /// Replace shortcut ID (keys, action and target).
     Set {
@@ -251,19 +253,31 @@ enum HotkeyCmd {
 
 #[derive(Debug, clap::Args)]
 struct HotkeySpec {
-    /// Key combination, e.g. Ctrl+Alt+M, Shift+F13, Pause, Win+Num5.
-    /// Letters, digits, Space and the like need Ctrl, Alt or Win.
+    /// Key combination, e.g. Ctrl+Alt+M, Shift+F13, Pause, Win+Num5,
+    /// VolumeUp (also a volume knob), MediaPlayPause.
+    /// Letters, digits, Space and the like need Ctrl, Alt or Win. The keys
+    /// no longer reach Windows or other applications.
     keys: String,
     /// What the shortcut does.
     #[arg(value_enum)]
     action: HotkeyKind,
     /// Strip or bus index (as in `mixercraft status`).
     target: u16,
-    /// Fader step in dB for strip-gain and bus-gain (negative = quieter).
+    /// mute, solo: `on`, `off` or `toggle` (default). gain: step in dB
+    /// (negative = quieter). level: dB. route: the bus index, then `on`,
+    /// `off` or `toggle`. device: `none`, `default` or a device id or name
+    /// (`mixercraft devices`).
+    #[arg(allow_negative_numbers = true)]
+    value: Vec<String>,
+    /// Fader step in dB for strip-gain and bus-gain without a value.
     #[arg(long, allow_negative_numbers = true, default_value_t = 3.0)]
     step: f32,
-    /// Act only while the keys are held: push-to-talk on a muted strip,
-    /// push-to-mute on an open one.
+    /// A further action run right after the first, in one argument:
+    /// "ACTION TARGET [VALUE]", e.g. --then "strip-mute 1 off". Repeatable.
+    #[arg(long, value_name = "ACTION")]
+    then: Vec<String>,
+    /// Act only while the keys are held and restore everything on release:
+    /// push-to-talk on a muted strip, push-to-mute on an open one.
     #[arg(long)]
     hold: bool,
 }
@@ -273,8 +287,13 @@ enum HotkeyKind {
     StripMute,
     StripSolo,
     StripGain,
+    StripLevel,
+    StripDevice,
+    Route,
     BusMute,
     BusGain,
+    BusLevel,
+    BusDevice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -285,24 +304,68 @@ enum KeyState {
 }
 
 impl HotkeySpec {
-    fn to_ipc(&self, id: u32) -> mixercraft_ipc::Hotkey {
-        use mixercraft_ipc::HotkeyAction as A;
-        let (t, step_db) = (self.target, self.step);
-        let action = match self.action {
-            HotkeyKind::StripMute => A::StripMute { strip: t },
-            HotkeyKind::StripSolo => A::StripSolo { strip: t },
-            HotkeyKind::StripGain => A::StripGain { strip: t, step_db },
-            HotkeyKind::BusMute => A::BusMute { bus: t },
-            HotkeyKind::BusGain => A::BusGain { bus: t, step_db },
-        };
+    fn to_ipc(&self, id: u32) -> anyhow::Result<mixercraft_ipc::Hotkey> {
+        let mut actions = vec![hotkey_action(self.action, self.target, &self.value, self.step)?];
+        for then in &self.then {
+            let words: Vec<String> = then.split_whitespace().map(str::to_owned).collect();
+            let [kind, target, value @ ..] = words.as_slice() else {
+                anyhow::bail!("--then \"{then}\": expected \"ACTION TARGET [VALUE]\"");
+            };
+            let kind = <HotkeyKind as clap::ValueEnum>::from_str(kind, true)
+                .map_err(|_| anyhow::anyhow!("--then \"{then}\": unknown action '{kind}'"))?;
+            let target = target.parse().with_context(|| format!("--then \"{then}\": bad strip or bus index"))?;
+            actions.push(hotkey_action(kind, target, value, self.step).with_context(|| format!("--then \"{then}\""))?);
+        }
         let mode = if self.hold { mixercraft_ipc::HotkeyMode::Hold } else { mixercraft_ipc::HotkeyMode::Toggle };
-        mixercraft_ipc::Hotkey { id, keys: self.keys.clone(), mode, action }
+        mixercraft_ipc::Hotkey::new(id, self.keys.clone(), mode, actions).context("no action")
     }
+}
+
+/// One shortcut action from its words on the command line.
+fn hotkey_action(
+    kind: HotkeyKind,
+    t: u16,
+    value: &[String],
+    step: f32,
+) -> anyhow::Result<mixercraft_ipc::HotkeyAction> {
+    use mixercraft_ipc::{HotkeyAction as A, HotkeySwitch as S};
+    let switch = |v: &[String]| match v {
+        [] => Ok(S::Toggle),
+        [v] if v.eq_ignore_ascii_case("toggle") => Ok(S::Toggle),
+        [v] if v.eq_ignore_ascii_case("on") => Ok(S::On),
+        [v] if v.eq_ignore_ascii_case("off") => Ok(S::Off),
+        v => Err(anyhow::anyhow!("expected `on`, `off` or `toggle`, not '{}'", v.join(" "))),
+    };
+    let db = |default: Option<f32>| match (value, default) {
+        ([], Some(d)) => Ok(d),
+        ([v], _) => v.parse::<f32>().with_context(|| format!("'{v}' is not a number of dB")),
+        _ => Err(anyhow::anyhow!("expected one number of dB")),
+    };
+    let device = || {
+        anyhow::ensure!(!value.is_empty(), "expected `none`, `default` or a device id or name");
+        Ok(device_choice(&value.join(" ")))
+    };
+    Ok(match kind {
+        HotkeyKind::StripMute => A::StripMute { strip: t, switch: switch(value)? },
+        HotkeyKind::StripSolo => A::StripSolo { strip: t, switch: switch(value)? },
+        HotkeyKind::StripGain => A::StripGain { strip: t, step_db: db(Some(step))? },
+        HotkeyKind::StripLevel => A::StripLevel { strip: t, db: db(None)? },
+        HotkeyKind::StripDevice => A::StripDevice { strip: t, choice: device()? },
+        HotkeyKind::Route => {
+            let [bus, rest @ ..] = value else { anyhow::bail!("route needs a strip and a bus index") };
+            let bus = bus.parse().with_context(|| format!("'{bus}' is not a bus index"))?;
+            A::Route { strip: t, bus, switch: switch(rest)? }
+        }
+        HotkeyKind::BusMute => A::BusMute { bus: t, switch: switch(value)? },
+        HotkeyKind::BusGain => A::BusGain { bus: t, step_db: db(Some(step))? },
+        HotkeyKind::BusLevel => A::BusLevel { bus: t, db: db(None)? },
+        HotkeyKind::BusDevice => A::BusDevice { bus: t, choice: device()? },
+    })
 }
 
 /// "Ctrl+Alt+M  mute strip 2 (Mic)".
 fn describe_hotkey(h: &mixercraft_ipc::Hotkey, s: &mixercraft_ipc::EngineStatus) -> String {
-    use mixercraft_ipc::HotkeyAction as A;
+    use mixercraft_ipc::{DeviceChoice, HotkeyAction as A, HotkeySwitch as S};
     let strip = |i: u16| {
         let name = s.strips.get(usize::from(i)).map_or("?", |x| x.name.as_str());
         format!("strip {i} ({name})")
@@ -311,13 +374,38 @@ fn describe_hotkey(h: &mixercraft_ipc::Hotkey, s: &mixercraft_ipc::EngineStatus)
         let b = s.buses.get(usize::from(i));
         format!("bus {i} ({} {})", b.map_or("?", |x| x.id.as_str()), b.map_or("", |x| x.name.as_str()))
     };
-    let what = match &h.action {
-        A::StripMute { strip: i } => format!("mute {}", strip(*i)),
-        A::StripSolo { strip: i } => format!("solo {}", strip(*i)),
-        A::StripGain { strip: i, step_db } => format!("{step_db:+} dB on {}", strip(*i)),
-        A::BusMute { bus: i } => format!("mute {}", bus(*i)),
-        A::BusGain { bus: i, step_db } => format!("{step_db:+} dB on {}", bus(*i)),
+    let switch = |sw: S, toggle: &str, on: &str, off: &str| match sw {
+        S::Toggle => toggle.to_owned(),
+        S::On => on.to_owned(),
+        S::Off => off.to_owned(),
     };
+    let mute = |sw| switch(sw, "toggle mute of", "mute", "unmute");
+    let device = |c: &DeviceChoice| match c {
+        DeviceChoice::None => "no device".to_owned(),
+        DeviceChoice::Default => "the default device".to_owned(),
+        DeviceChoice::Device { id, name } => name.clone().or_else(|| id.clone()).unwrap_or_default(),
+    };
+    let what = h
+        .actions()
+        .map(|a| match a {
+            A::StripMute { strip: i, switch: sw } => format!("{} {}", mute(*sw), strip(*i)),
+            A::StripSolo { strip: i, switch: sw } => {
+                format!("{} {}", switch(*sw, "toggle solo of", "solo", "unsolo"), strip(*i))
+            }
+            A::StripGain { strip: i, step_db } => format!("{step_db:+} dB on {}", strip(*i)),
+            A::StripLevel { strip: i, db } => format!("{} to {db} dB", strip(*i)),
+            A::StripDevice { strip: i, choice } => format!("{} to {}", strip(*i), device(choice)),
+            A::Route { strip: i, bus: b, switch: sw } => {
+                let verb = switch(*sw, "toggle route", "connect", "disconnect");
+                format!("{verb} {} -> {}", strip(*i), bus(*b))
+            }
+            A::BusMute { bus: i, switch: sw } => format!("{} {}", mute(*sw), bus(*i)),
+            A::BusGain { bus: i, step_db } => format!("{step_db:+} dB on {}", bus(*i)),
+            A::BusLevel { bus: i, db } => format!("{} to {db} dB", bus(*i)),
+            A::BusDevice { bus: i, choice } => format!("{} to {}", bus(*i), device(choice)),
+        })
+        .collect::<Vec<_>>()
+        .join(", then ");
     let hold = if h.mode == mixercraft_ipc::HotkeyMode::Hold { ", while held" } else { "" };
     format!("{:>3}  {:22} {what}{hold}", h.id, h.keys)
 }
@@ -372,13 +460,23 @@ fn hotkey(action: &HotkeyCmd) -> anyhow::Result<()> {
             other => anyhow::bail!("unexpected answer: {other:?}"),
         }
     };
+    let set = |c: &mut Client, spec: &HotkeySpec, id: u32| -> anyhow::Result<()> {
+        let hotkey = spec.to_ipc(id)?;
+        if hotkey.needs_multi_action() && !hk.multi_action {
+            anyhow::bail!(
+                "the running engine is older than this mixercraft and cannot run this shortcut; restart it \
+                 (`mixercraft shutdown`, then start mixercraftd or the app)"
+            );
+        }
+        send(c, Request::SetHotkey { hotkey })
+    };
     match action {
         HotkeyCmd::List => {
             print_hotkeys(&s);
             return Ok(());
         }
-        HotkeyCmd::Add(spec) => send(&mut c, Request::SetHotkey { hotkey: spec.to_ipc(0) })?,
-        HotkeyCmd::Set { id, spec } => send(&mut c, Request::SetHotkey { hotkey: spec.to_ipc(*id) })?,
+        HotkeyCmd::Add(spec) => set(&mut c, spec, 0)?,
+        HotkeyCmd::Set { id, spec } => set(&mut c, spec, *id)?,
         HotkeyCmd::Remove { id } => send(&mut c, Request::RemoveHotkey { id: *id })?,
         HotkeyCmd::Clear => {
             for b in &hk.bindings {
@@ -887,8 +985,72 @@ fn device_choice(arg: &str) -> mixercraft_ipc::DeviceChoice {
 
 #[cfg(test)]
 mod tests {
-    use super::path_is_under;
+    use super::{Args, Cmd, HotkeyCmd, path_is_under};
+    use clap::Parser as _;
+    use mixercraft_ipc::{DeviceChoice, HotkeyAction as A, HotkeyMode, HotkeySwitch as S};
     use std::path::Path;
+
+    fn hotkey(args: &[&str]) -> Result<mixercraft_ipc::Hotkey, String> {
+        let cli =
+            Args::try_parse_from(["mixercraft", "hotkey", "add"].iter().chain(args)).map_err(|e| e.to_string())?;
+        let Cmd::Hotkey { action: HotkeyCmd::Add(spec) } = cli.command else { panic!("not hotkey add") };
+        spec.to_ipc(0).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn hotkey_actions_are_parsed() {
+        let actions = |args: &[&str]| hotkey(args).unwrap().actions().cloned().collect::<Vec<_>>();
+        assert_eq!(actions(&["Ctrl+Alt+M", "strip-mute", "2"]), [A::StripMute { strip: 2, switch: S::Toggle }]);
+        assert_eq!(actions(&["F13", "bus-gain", "1"]), [A::BusGain { bus: 1, step_db: 3.0 }]);
+        assert_eq!(actions(&["F13", "bus-gain", "1", "--step", "-2"]), [A::BusGain { bus: 1, step_db: -2.0 }]);
+        assert_eq!(actions(&["VolumeDown", "bus-gain", "0", "-1"]), [A::BusGain { bus: 0, step_db: -1.0 }]);
+        let h = hotkey(&[
+            "F13",
+            "strip-mute",
+            "0",
+            "on",
+            "--hold",
+            "--then",
+            "strip-mute 1 off",
+            "--then",
+            "route 1 0",
+            "--then",
+            "strip-level 0 -12.5",
+            "--then",
+            "bus-device 1 USB Headphones",
+            "--then",
+            "strip-device 0 default",
+        ])
+        .unwrap();
+        assert_eq!(h.mode, HotkeyMode::Hold);
+        let name = "USB Headphones".to_string();
+        assert_eq!(
+            h.actions().cloned().collect::<Vec<_>>(),
+            [
+                A::StripMute { strip: 0, switch: S::On },
+                A::StripMute { strip: 1, switch: S::Off },
+                A::Route { strip: 1, bus: 0, switch: S::Toggle },
+                A::StripLevel { strip: 0, db: -12.5 },
+                A::BusDevice { bus: 1, choice: DeviceChoice::Device { id: None, name: Some(name) } },
+                A::StripDevice { strip: 0, choice: DeviceChoice::Default },
+            ]
+        );
+    }
+
+    #[test]
+    fn bad_hotkey_actions_are_refused() {
+        for args in [
+            &["F13", "strip-mute", "0", "maybe"][..],
+            &["F13", "strip-mute", "0", "on", "off"],
+            &["F13", "strip-level", "0"],
+            &["F13", "route", "0"],
+            &["F13", "bus-device", "0"],
+            &["F13", "strip-mute", "0", "--then", "strip-mute"],
+            &["F13", "strip-mute", "0", "--then", "fly 1"],
+        ] {
+            assert!(hotkey(args).is_err(), "{args:?}");
+        }
+    }
 
     #[test]
     fn path_is_under_matches_whole_folders() {
