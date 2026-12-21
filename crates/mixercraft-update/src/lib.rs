@@ -354,7 +354,15 @@ pub fn verify_file(path: &Path, sha256: &str, size: u64) -> Result<(), UpdateErr
 pub fn sha256_file(path: &Path) -> Result<String, UpdateError> {
     let mut file = File::open(path).map_err(io_err(format!("cannot read {}", path.display())))?;
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher).map_err(io_err(format!("cannot read {}", path.display())))?;
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_err(format!("cannot read {}", path.display()))(e)),
+        }
+    }
     Ok(hex(&hasher.finalize()))
 }
 
