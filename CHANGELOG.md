@@ -38,6 +38,10 @@ All notable changes to this project are documented here. The format follows
 - Editing a shortcut in the app changed a volume step the app does not
   offer (set on the command line) to the nearest one it does.
 
+### Security
+- Updated `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650:
+  stack overflow on nested input, RUSTSEC-2026-0659).
+
 ## [0.3.2] - 2026-11-22
 
 0.3.1 was tagged but never published (a release mistake); 0.3.2 has the
