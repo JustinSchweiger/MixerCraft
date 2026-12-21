@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN, WM_TIMER,
 };
 
-use crate::{Combo, Error, Event, Key, Registration};
+use crate::{Binding, Combo, Error, Event, Key, Registration};
 
 /// While a hotkey is held, its key is polled this often to detect release.
 const RELEASE_POLL_MS: u32 = 15;
@@ -67,7 +67,7 @@ type Callback = Box<dyn FnMut(Event) + Send>;
 pub(crate) struct Listener {
     thread: u32,
     join: Option<JoinHandle<()>>,
-    requests: Sender<Vec<(u32, Combo)>>,
+    requests: Sender<Vec<Binding>>,
     results: Receiver<Vec<Registration>>,
 }
 
@@ -94,8 +94,8 @@ impl Listener {
         Ok(Self { thread, join: Some(join), requests: req_tx, results: res_rx })
     }
 
-    pub(crate) fn register(&self, bindings: &[(u32, Combo)]) -> Vec<Registration> {
-        let failed = |why: &str| bindings.iter().map(|(id, _)| (*id, Err(why.to_owned()))).collect();
+    pub(crate) fn register(&self, bindings: &[Binding]) -> Vec<Registration> {
+        let failed = |why: &str| bindings.iter().map(|b| (b.id, Err(why.to_owned()))).collect();
         // Drop answers to earlier requests that timed out.
         while self.results.try_recv().is_ok() {}
         if self.requests.send(bindings.to_vec()).is_err() || !post(self.thread, WM_REREGISTER) {
@@ -116,10 +116,10 @@ impl Drop for Listener {
 
 struct Worker {
     on_event: Callback,
-    requests: Receiver<Vec<(u32, Combo)>>,
+    requests: Receiver<Vec<Binding>>,
     results: Sender<Vec<Registration>>,
-    /// Win32 hotkey id → (binding id, virtual-key code).
-    active: HashMap<i32, (u32, u16)>,
+    /// Win32 hotkey id → binding.
+    active: HashMap<i32, Binding>,
     /// Hotkeys currently held down: (binding id, virtual-key code).
     held: Vec<(u32, u16)>,
 }
@@ -143,11 +143,18 @@ impl Worker {
                 }
                 WM_HOTKEY => {
                     let Ok(hk) = i32::try_from(msg.wParam.0) else { continue };
-                    let Some(&(id, vk)) = self.active.get(&hk) else { continue };
+                    let Some(&Binding { id, combo, repeat }) = self.active.get(&hk) else { continue };
                     if self.held.iter().any(|h| h.0 == id) {
+                        // Without auto-repeat (MOD_NOREPEAT) this is a new
+                        // press: the keys went up and down again between two
+                        // polls, as a quickly turned volume knob does.
+                        if !repeat {
+                            (self.on_event)(Event { id, pressed: false });
+                        }
+                        (self.on_event)(Event { id, pressed: true });
                         continue;
                     }
-                    self.held.push((id, vk));
+                    self.held.push((id, combo.key.windows_vk()));
                     (self.on_event)(Event { id, pressed: true });
                     if timer == 0 {
                         // SAFETY: thread timer without window or callback;
@@ -188,14 +195,15 @@ impl Worker {
         self.active.clear();
     }
 
-    fn reregister(&mut self, bindings: &[(u32, Combo)]) -> Vec<Registration> {
+    fn reregister(&mut self, bindings: &[Binding]) -> Vec<Registration> {
         self.unregister_all();
         // Releases of keys that are no longer bound are still reported, so a
         // held push-to-talk never sticks.
         let mut out = Vec::with_capacity(bindings.len());
-        for (n, (id, combo)) in bindings.iter().enumerate() {
+        for (n, binding) in bindings.iter().enumerate() {
             let Ok(hk) = i32::try_from(n + 1) else { break };
-            let mut mods = MOD_NOREPEAT;
+            let Binding { id, combo, repeat } = *binding;
+            let mut mods = if repeat { HOT_KEY_MODIFIERS(0) } else { MOD_NOREPEAT };
             for (on, m) in
                 [(combo.ctrl, MOD_CONTROL), (combo.alt, MOD_ALT), (combo.shift, MOD_SHIFT), (combo.win, MOD_WIN)]
             {
@@ -208,8 +216,8 @@ impl Worker {
             let res = unsafe { RegisterHotKey(None, hk, mods, u32::from(vk)) };
             match res {
                 Ok(()) => {
-                    self.active.insert(hk, (*id, vk));
-                    out.push((*id, Ok(())));
+                    self.active.insert(hk, *binding);
+                    out.push((id, Ok(())));
                 }
                 Err(e) => {
                     let why = if e.code().0 as u32 & 0xFFFF == 1409 {
@@ -218,7 +226,7 @@ impl Worker {
                     } else {
                         format!("cannot register {combo}: {}", e.message())
                     };
-                    out.push((*id, Err(why)));
+                    out.push((id, Err(why)));
                 }
             }
         }

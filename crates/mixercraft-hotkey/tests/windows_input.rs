@@ -11,7 +11,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use mixercraft_hotkey::{Combo, Event, Listener, capture};
+use mixercraft_hotkey::{Binding, Combo, Event, Listener, capture};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
 };
@@ -57,7 +57,7 @@ fn registered_hotkey_reports_press_and_release() {
         let _ = tx.send(e);
     })
     .unwrap();
-    let reg = listener.register(&[(42, combo)]);
+    let reg = listener.register(&[Binding { id: 42, combo, repeat: false }]);
     assert_eq!(reg, vec![(42, Ok(()))]);
 
     press_combo(combo.key.windows_vk(), Duration::from_millis(200));
@@ -72,13 +72,42 @@ fn registered_hotkey_reports_press_and_release() {
         let _ = tx2.send(e);
     })
     .unwrap();
-    let reg = other.register(&[(1, combo)]);
+    let reg = other.register(&[Binding { id: 1, combo, repeat: false }]);
     assert!(reg[0].1.as_ref().is_err_and(|e| e.contains("already used")), "{reg:?}");
 
     // After unregistering, the keys no longer fire.
     assert!(listener.register(&[]).is_empty());
     press_combo(combo.key.windows_vk(), Duration::from_millis(50));
     assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+}
+
+/// A volume knob sends one short key press per step, faster than the release
+/// poll: none may be lost, and each press gets its release.
+#[test]
+#[ignore = "injects key presses; needs an interactive desktop"]
+fn fast_volume_knob_steps_are_all_reported() {
+    const STEPS: usize = 25;
+    let combo: Combo = "VolumeDown".parse().unwrap();
+    let vk = combo.key.windows_vk();
+    for repeat in [false, true] {
+        let (tx, rx) = mpsc::channel();
+        let listener = Listener::start(move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+        assert_eq!(listener.register(&[Binding { id: 7, combo, repeat }]), vec![(7, Ok(()))]);
+        for _ in 0..STEPS {
+            send(&[key(vk, false), key(vk, true)]);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let events: Vec<bool> = rx.try_iter().map(|e| e.pressed).collect();
+        assert_eq!(events.iter().filter(|p| **p).count(), STEPS, "repeat {repeat}: {events:?}");
+        assert_eq!(events.last(), Some(&false), "released at the end");
+        if !repeat {
+            assert!(events.chunks(2).all(|c| c == [true, false]), "{events:?}");
+        }
+    }
 }
 
 #[test]

@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mixercraft_config::{
-    BusConfig, Config, DeviceRef, FxConfig, HotkeyAction, HotkeyMode, HotkeysConfig, Sink, Source, StripConfig,
+    BusConfig, Config, FxConfig, HotkeyAction, HotkeyMode, HotkeysConfig, Sink, Source, StripConfig,
 };
 use mixercraft_core::chime::ChimeKind;
 use mixercraft_core::engine::{Command, EngineHandle, engine};
@@ -40,8 +40,8 @@ use mixercraft_core::keepawake::{KeepAwakeMode, KeepAwakeParams};
 use mixercraft_core::mixer::{BusSpec, Mixer, MixerCommand, MixerLayout, MixerMeters, StripSpec};
 use mixercraft_core::stats::FifoStats;
 use mixercraft_ipc::{
-    BusStatus, DeviceChoice, DeviceStatus, DeviceSummary, EngineSettings, EngineState, EngineStatus, ErrorCode,
-    FifoStatus, LatencyProfile, Level, MeterSnapshot, RecoveryEvent, Request, Response, StripStatus, VirtualRepair,
+    BusStatus, DeviceStatus, DeviceSummary, EngineSettings, EngineState, EngineStatus, ErrorCode, FifoStatus,
+    LatencyProfile, Level, MeterSnapshot, RecoveryEvent, Request, Response, StripStatus, VirtualRepair,
 };
 use mixercraft_platform::{AudioSystem, DeviceSelector, FaultKind, OpenStream, StreamFault, StreamInfo, StreamRequest};
 use tracing::{debug, error, info, warn};
@@ -914,10 +914,11 @@ impl Supervisor {
         let mut config = self.config.clone();
         let removed = config.strips.remove(i);
         let strip = u16::try_from(i).unwrap_or(u16::MAX);
-        config.hotkeys.bindings.retain_mut(|b| !b.action.on_strip_removed(strip));
+        config.hotkeys.on_strip_removed(strip);
         let hotkeys_changed = config.hotkeys != self.config.hotkeys;
         let r = self.reshape(config, Some(i), None);
         if matches!(r, Response::Ok) {
+            self.hotkeys.on_strip_removed(strip);
             if hotkeys_changed {
                 self.hotkeys.apply(&self.config.hotkeys);
             }
@@ -942,10 +943,7 @@ impl Supervisor {
         for s in &mut config.strips {
             s.routes.retain(|r| *r != removed.id);
         }
-        config.hotkeys.bindings.retain(|h| h.action.bus() != Some(removed.id.as_str()));
-        if config.hotkeys.feedback_bus.as_deref() == Some(removed.id.as_str()) {
-            config.hotkeys.feedback_bus = None;
-        }
+        config.hotkeys.on_bus_removed(&removed.id);
         let hotkeys_changed = config.hotkeys != self.config.hotkeys;
         // Keep the same master bus (it is chosen by id, or as the first bus
         // with a device).
@@ -955,6 +953,7 @@ impl Supervisor {
         }
         let r = self.reshape(config, None, Some(b));
         if matches!(r, Response::Ok) {
+            self.hotkeys.on_bus_removed(&removed.id);
             if hotkeys_changed {
                 self.hotkeys.apply(&self.config.hotkeys);
             }
@@ -1065,7 +1064,7 @@ impl Supervisor {
         let r = self.store_hotkeys(all);
         if matches!(r, Response::Ok) {
             let what = if added { "hotkey added" } else { "hotkey changed" };
-            info!(id = binding.id, keys = %binding.keys, action = ?binding.action, "{what}");
+            info!(id = binding.id, keys = %binding.keys, actions = ?binding.actions, "{what}");
         }
         r
     }
@@ -1094,71 +1093,62 @@ impl Supervisor {
         self.store_hotkeys(all)
     }
 
-    /// The new on/off value of a mute or solo shortcut, or `None` when the
-    /// event changes nothing (release in toggle mode, repeated press).
-    fn switched(&mut self, id: u32, mode: HotkeyMode, pressed: bool, current: bool) -> Option<bool> {
-        match (mode, pressed) {
-            (HotkeyMode::Toggle, true) => Some(!current),
-            (HotkeyMode::Toggle, false) => None,
-            (HotkeyMode::Hold, true) => self.hotkeys.hold(id, current).then_some(!current),
-            (HotkeyMode::Hold, false) => self.hotkeys.release(id).filter(|v| *v != current),
-        }
-    }
-
-    /// Runs a shortcut's action through the normal request path (ramped,
-    /// persisted), then plays the confirmation tone.
+    /// Runs a shortcut's actions in order through the normal request path
+    /// (ramped, persisted), then plays the confirmation tone. In hold mode
+    /// the release restores what the press changed.
     fn trigger_hotkey(&mut self, id: u32, pressed: bool) -> Response {
-        let invalid = |m: &str| Response::Error { code: ErrorCode::InvalidArgument, message: m.into() };
         let Some(binding) = self.config.hotkeys.bindings.iter().find(|b| b.id == id).cloned() else {
-            return invalid("no such hotkey");
+            return Response::Error { code: ErrorCode::InvalidArgument, message: "no such hotkey".into() };
         };
-        let bus_of = |config: &Config, id: &str| config.bus_index(id).and_then(|b| u16::try_from(b).ok());
-        let (request, up) = match &binding.action {
-            HotkeyAction::StripGain { strip, step_db } => {
-                let Some(s) = self.config.strips.get(usize::from(*strip)) else { return invalid("no such strip") };
-                if !pressed {
-                    return Response::Ok;
-                }
-                let db = hotkeys::stepped_gain(s.gain_db, *step_db);
-                (Request::SetStripGain { strip: *strip, db }, *step_db > 0.0)
-            }
-            HotkeyAction::BusGain { bus, step_db } => {
-                let Some(b) = bus_of(&self.config, bus) else { return invalid("no such bus") };
-                if !pressed {
-                    return Response::Ok;
-                }
-                let db = hotkeys::stepped_gain(self.config.buses[usize::from(b)].gain_db, *step_db);
-                (Request::SetBusGain { bus: b, db }, *step_db > 0.0)
-            }
-            HotkeyAction::StripMute { strip } => {
-                let Some(s) = self.config.strips.get(usize::from(*strip)) else { return invalid("no such strip") };
-                let current = s.mute;
-                let Some(mute) = self.switched(id, binding.mode, pressed, current) else { return Response::Ok };
-                (Request::SetStripMute { strip: *strip, mute }, !mute)
-            }
-            HotkeyAction::StripSolo { strip } => {
-                let Some(s) = self.config.strips.get(usize::from(*strip)) else { return invalid("no such strip") };
-                let current = s.solo;
-                let Some(solo) = self.switched(id, binding.mode, pressed, current) else { return Response::Ok };
-                (Request::SetStripSolo { strip: *strip, solo }, solo)
-            }
-            HotkeyAction::BusMute { bus } => {
-                let Some(b) = bus_of(&self.config, bus) else { return invalid("no such bus") };
-                let current = self.config.buses[usize::from(b)].mute;
-                let Some(mute) = self.switched(id, binding.mode, pressed, current) else { return Response::Ok };
-                (Request::SetBusMute { bus: b, mute }, !mute)
-            }
-        };
-        info!(keys = %binding.keys, pressed, ?request, "hotkey");
-        let r = self.handle_request(request);
-        if matches!(r, Response::Ok) {
-            let level_db = self.config.hotkeys.feedback_level_db;
-            if let Some(bus) = self.config.hotkeys.feedback_bus.as_deref().and_then(|id| bus_of(&self.config, id)) {
-                let kind = if up { ChimeKind::Up } else { ChimeKind::Down };
-                self.send(Command::Mixer(MixerCommand::BusChime { bus, kind, level_db }));
-            }
+        if pressed && self.hotkeys.is_held(id) {
+            return Response::Ok; // a repeated press while held
         }
-        r
+        let hold = pressed && binding.mode == HotkeyMode::Hold;
+        let steps_only = binding.actions.iter().all(HotkeyAction::is_step);
+        let actions = if pressed { binding.actions } else { self.hotkeys.release(id) };
+        let (mut restore, mut up, mut changed) = (Vec::new(), None, false);
+        let mut result = Response::Ok;
+        for action in &actions {
+            // Planned one at a time: an action sees what the earlier ones did.
+            let Some(plan) = hotkeys::plan(action, &self.config) else {
+                result = Response::Error { code: ErrorCode::InvalidArgument, message: "no such strip or bus".into() };
+                break;
+            };
+            if let Some(request) = plan.request {
+                if steps_only {
+                    debug!(keys = %binding.keys, ?request, "hotkey");
+                } else {
+                    info!(keys = %binding.keys, pressed, ?request, "hotkey");
+                }
+                let r = self.handle_request(request);
+                if !matches!(r, Response::Ok) {
+                    // Do not go on: unmuting B after muting A failed would
+                    // leave both open.
+                    result = r;
+                    break;
+                }
+                changed = true;
+                restore.extend(plan.restore);
+            }
+            // The first action decides how the tone sounds.
+            up.get_or_insert(plan.up);
+        }
+        if hold {
+            restore.reverse();
+            self.hotkeys.hold(id, restore);
+        }
+        // A press is confirmed even if everything was already as wanted.
+        if let (Response::Ok, Some(up)) = (&result, up)
+            && (pressed || changed)
+            && let Some(bus) = self.config.hotkeys.feedback_bus.as_deref().and_then(|id| self.config.bus_index(id))
+            && let Ok(bus) = u16::try_from(bus)
+            && self.hotkeys.tone_due(steps_only, Instant::now())
+        {
+            let kind = if up { ChimeKind::Up } else { ChimeKind::Down };
+            let level_db = self.config.hotkeys.feedback_level_db;
+            self.send(Command::Mixer(MixerCommand::BusChime { bus, kind, level_db }));
+        }
+        result
     }
 
     fn send(&mut self, cmd: Command) {
@@ -1222,11 +1212,7 @@ impl Supervisor {
             Request::SetStripSource { strip, choice } => {
                 let i = usize::from(strip);
                 let Some(s) = self.config.strips.get_mut(i) else { return invalid("no such strip") };
-                s.source = match choice {
-                    DeviceChoice::None => Source::None,
-                    DeviceChoice::Default => Source::DefaultInput,
-                    DeviceChoice::Device { id, name } => Source::Device(DeviceRef { id, name }),
-                };
+                s.source = hotkeys::source_from(choice);
                 let (selector, label) = (selector_for_source(&s.source), s.name.clone());
                 self.reassign(false, i, selector, label);
                 self.dirty_since = Some(Instant::now());
@@ -1235,11 +1221,7 @@ impl Supervisor {
             Request::SetBusSink { bus, choice } => {
                 let i = usize::from(bus);
                 let Some(b) = self.config.buses.get_mut(i) else { return invalid("no such bus") };
-                b.sink = match choice {
-                    DeviceChoice::None => Sink::None,
-                    DeviceChoice::Default => Sink::DefaultOutput,
-                    DeviceChoice::Device { id, name } => Sink::Device(DeviceRef { id, name }),
-                };
+                b.sink = hotkeys::sink_from(choice);
                 let (selector, label) = (selector_for_sink(&b.sink), b.name.clone());
                 self.reassign(true, i, selector, label);
                 self.dirty_since = Some(Instant::now());
@@ -1480,11 +1462,7 @@ impl Supervisor {
                         eq_high_db: s.fx.eq_high_db,
                         noise_suppression: s.fx.noise_suppression,
                     },
-                    source_choice: match &s.source {
-                        Source::None => DeviceChoice::None,
-                        Source::DefaultInput => DeviceChoice::Default,
-                        Source::Device(d) => DeviceChoice::Device { id: d.id.clone(), name: d.name.clone() },
-                    },
+                    source_choice: hotkeys::source_choice(&s.source),
                 })
                 .collect(),
             buses: self
@@ -1501,11 +1479,7 @@ impl Supervisor {
                     channels: b.channels,
                     gain_db: b.gain_db,
                     mute: b.mute,
-                    sink_choice: match &b.sink {
-                        Sink::None => DeviceChoice::None,
-                        Sink::DefaultOutput => DeviceChoice::Default,
-                        Sink::Device(d) => DeviceChoice::Device { id: d.id.clone(), name: d.name.clone() },
-                    },
+                    sink_choice: hotkeys::sink_choice(&b.sink),
                 })
                 .collect(),
             recovery_events: self.recovery_log.iter().cloned().collect(),
@@ -1569,6 +1543,7 @@ fn check_matches(probed: &StreamInfo, opened: &StreamInfo) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mixercraft_ipc::DeviceChoice;
 
     #[test]
     fn layout_maps_routes_by_bus_id() {
@@ -1707,7 +1682,15 @@ mod tests {
     }
 
     fn hotkey(keys: &str, mode: mixercraft_ipc::HotkeyMode, action: mixercraft_ipc::HotkeyAction) -> Request {
-        Request::SetHotkey { hotkey: mixercraft_ipc::Hotkey { id: 0, keys: keys.into(), mode, action } }
+        multi_hotkey(keys, mode, vec![action])
+    }
+
+    fn multi_hotkey(
+        keys: &str,
+        mode: mixercraft_ipc::HotkeyMode,
+        actions: Vec<mixercraft_ipc::HotkeyAction>,
+    ) -> Request {
+        Request::SetHotkey { hotkey: mixercraft_ipc::Hotkey::new(0, keys.into(), mode, actions).expect("an action") }
     }
 
     fn hotkey_status(s: &Supervisor) -> mixercraft_ipc::HotkeysStatus {
@@ -1716,12 +1699,12 @@ mod tests {
 
     #[test]
     fn hotkeys_toggle_hold_and_step_through_the_normal_path() {
-        use mixercraft_ipc::{HotkeyAction as A, HotkeyFeedback, HotkeyMode as M};
+        use mixercraft_ipc::{HotkeyAction as A, HotkeyFeedback, HotkeyMode as M, HotkeySwitch as S};
         let mut s = deviceless();
         ok(s.handle_request(Request::AddStrip { name: "Mic".into() }));
         ok(s.handle_request(Request::AddBus { name: "Chat".into() }));
-        ok(s.handle_request(hotkey("alt+ctrl+m", M::Toggle, A::StripMute { strip: 1 })));
-        ok(s.handle_request(hotkey("F13", M::Hold, A::BusMute { bus: 1 })));
+        ok(s.handle_request(hotkey("alt+ctrl+m", M::Toggle, A::StripMute { strip: 1, switch: S::Toggle })));
+        ok(s.handle_request(hotkey("F13", M::Hold, A::BusMute { bus: 1, switch: S::Toggle })));
         ok(s.handle_request(hotkey("Ctrl+Shift+Up", M::Toggle, A::StripGain { strip: 0, step_db: 3.0 })));
         let st = hotkey_status(&s);
         assert!(!st.available, "no listener in tests");
@@ -1730,12 +1713,15 @@ mod tests {
         assert_eq!(st.bindings[0].hotkey.keys, "Ctrl+Alt+M", "stored canonically");
         assert!(
             matches!(
-                s.handle_request(hotkey("Ctrl+Alt+M", M::Toggle, A::StripSolo { strip: 0 })),
+                s.handle_request(hotkey("Ctrl+Alt+M", M::Toggle, A::StripSolo { strip: 0, switch: S::Toggle })),
                 Response::Error { .. }
             ),
             "same keys twice"
         );
-        assert!(matches!(s.handle_request(hotkey("M", M::Toggle, A::StripSolo { strip: 0 })), Response::Error { .. }));
+        assert!(matches!(
+            s.handle_request(hotkey("M", M::Toggle, A::StripSolo { strip: 0, switch: S::Toggle })),
+            Response::Error { .. }
+        ));
 
         // Toggle: each press switches; releases do nothing.
         ok(s.handle_request(Request::TriggerHotkey { id: 1, pressed: true }));
@@ -1785,20 +1771,94 @@ mod tests {
     }
 
     #[test]
+    fn one_hotkey_runs_several_actions_and_hold_restores_them() {
+        use mixercraft_ipc::{HotkeyAction as A, HotkeyMode as M, HotkeySwitch as S};
+        let mut s = deviceless();
+        ok(s.handle_request(Request::AddStrip { name: "B".into() }));
+        ok(s.handle_request(Request::AddBus { name: "Phones".into() }));
+        // A/B switch: mute A, unmute B, whatever their state was.
+        let ab = vec![A::StripMute { strip: 0, switch: S::On }, A::StripMute { strip: 1, switch: S::Off }];
+        ok(s.handle_request(multi_hotkey("Ctrl+Alt+A", M::Toggle, ab.clone())));
+        assert!(hotkey_status(&s).multi_action);
+        assert_eq!(hotkey_status(&s).bindings[0].hotkey.actions().cloned().collect::<Vec<_>>(), ab);
+        ok(s.handle_request(Request::SetStripMute { strip: 1, mute: true }));
+        for _ in 0..2 {
+            ok(s.handle_request(Request::TriggerHotkey { id: 1, pressed: true }));
+            ok(s.handle_request(Request::TriggerHotkey { id: 1, pressed: false }));
+            assert_eq!((s.config.strips[0].mute, s.config.strips[1].mute), (true, false), "never drifts");
+        }
+
+        // Hold: everything goes back on release, also when two actions
+        // touch the same strip; steps stay.
+        ok(s.handle_request(Request::SetStripGain { strip: 1, db: -3.0 }));
+        let duck = vec![
+            A::StripLevel { strip: 1, db: -20.0 },
+            A::StripLevel { strip: 1, db: -30.0 },
+            A::Route { strip: 0, bus: 1, switch: S::On },
+            A::BusMute { bus: 1, switch: S::Toggle },
+            A::BusGain { bus: 0, step_db: -1.0 },
+        ];
+        ok(s.handle_request(multi_hotkey("F13", M::Hold, duck)));
+        ok(s.handle_request(Request::TriggerHotkey { id: 2, pressed: true }));
+        ok(s.handle_request(Request::TriggerHotkey { id: 2, pressed: true }));
+        assert_eq!(s.config.strips[1].gain_db, -30.0);
+        assert_eq!(s.config.strips[0].routes, ["A2"]);
+        assert!(s.config.buses[1].mute);
+        assert_eq!(s.config.buses[0].gain_db, -1.0, "the repeated press did nothing");
+        ok(s.handle_request(Request::TriggerHotkey { id: 2, pressed: false }));
+        assert_eq!(s.config.strips[1].gain_db, -3.0);
+        assert!(s.config.strips[0].routes.is_empty());
+        assert!(!s.config.buses[1].mute);
+        assert_eq!(s.config.buses[0].gain_db, -1.0);
+
+        // A strip removed while the keys are held: its neighbour keeps its state.
+        ok(s.handle_request(multi_hotkey("F14", M::Hold, vec![A::StripMute { strip: 0, switch: S::Off }])));
+        ok(s.handle_request(Request::AddStrip { name: "C".into() }));
+        ok(s.handle_request(Request::TriggerHotkey { id: 3, pressed: true }));
+        assert!(!s.config.strips[0].mute);
+        ok(s.handle_request(Request::RemoveStrip { strip: 0 }));
+        let _ = s.handle_request(Request::TriggerHotkey { id: 3, pressed: false });
+        assert!(!s.config.strips[0].mute, "B must not get A's mute");
+        s.config.validate().unwrap();
+    }
+
+    #[test]
+    fn a_hotkey_switches_devices() {
+        use mixercraft_ipc::{HotkeyAction as A, HotkeyMode as M};
+        let mut s = deviceless();
+        let choice = DeviceChoice::Device { id: Some("test:none".into()), name: Some("Headphones".into()) };
+        ok(s.handle_request(multi_hotkey(
+            "MediaNext",
+            M::Toggle,
+            vec![
+                A::BusDevice { bus: 0, choice: choice.clone() },
+                A::StripDevice { strip: 0, choice: DeviceChoice::None },
+            ],
+        )));
+        ok(s.handle_request(Request::TriggerHotkey { id: 1, pressed: true }));
+        assert_eq!(s.status().buses[0].sink_choice, choice);
+        assert_eq!(s.status().strips[0].source_choice, DeviceChoice::None);
+    }
+
+    #[test]
     fn removing_strips_and_buses_updates_hotkeys() {
-        use mixercraft_ipc::{HotkeyAction as A, HotkeyFeedback, HotkeyMode as M};
+        use mixercraft_ipc::{HotkeyAction as A, HotkeyFeedback, HotkeyMode as M, HotkeySwitch as S};
         let mut s = deviceless();
         ok(s.handle_request(Request::AddStrip { name: "Game".into() }));
         ok(s.handle_request(Request::AddStrip { name: "Mic".into() }));
         ok(s.handle_request(Request::AddBus { name: "Chat".into() }));
-        ok(s.handle_request(hotkey("Ctrl+Alt+1", M::Toggle, A::StripMute { strip: 1 })));
-        ok(s.handle_request(hotkey("Ctrl+Alt+2", M::Toggle, A::StripMute { strip: 2 })));
-        ok(s.handle_request(hotkey("Ctrl+Alt+3", M::Toggle, A::BusMute { bus: 1 })));
+        ok(s.handle_request(hotkey("Ctrl+Alt+1", M::Toggle, A::StripMute { strip: 1, switch: S::Toggle })));
+        ok(s.handle_request(hotkey("Ctrl+Alt+2", M::Toggle, A::StripMute { strip: 2, switch: S::Toggle })));
+        ok(s.handle_request(hotkey("Ctrl+Alt+3", M::Toggle, A::BusMute { bus: 1, switch: S::Toggle })));
         ok(s.handle_request(Request::SetHotkeyFeedback { feedback: HotkeyFeedback { bus: Some(1), level_db: -20.0 } }));
         ok(s.handle_request(Request::RemoveStrip { strip: 1 }));
         let b = &s.config.hotkeys.bindings;
         assert_eq!(b.len(), 2, "the removed strip's shortcut is gone");
-        assert_eq!(b[0].action, HotkeyAction::StripMute { strip: 1 }, "Mic moved up and its shortcut follows");
+        assert_eq!(
+            b[0].actions,
+            [HotkeyAction::StripMute { strip: 1, switch: mixercraft_config::HotkeySwitch::Toggle }],
+            "Mic moved up and its shortcut follows"
+        );
         ok(s.handle_request(Request::RemoveBus { bus: 1 }));
         assert_eq!(s.config.hotkeys.bindings.len(), 1);
         assert_eq!(s.config.hotkeys.feedback_bus, None);

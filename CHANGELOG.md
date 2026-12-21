@@ -6,6 +6,38 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Shortcuts can use volume and media keys (`VolumeUp`, `VolumeDown`,
+  `VolumeMute`, `MediaPlayPause`, `MediaNext`, `MediaPrevious`,
+  `MediaStop`), and so volume knobs and rotary encoders that send them:
+  every knob step counts, also when turned fast, and a held volume key keeps
+  moving the fader. Bound alone, such a key controls only MixerCraft, not
+  the Windows volume or a media player; with Ctrl, Alt or Win both work.
+  (#49)
+- A shortcut can run up to 16 actions in order, e.g. mute one input and
+  unmute another. New kinds of actions: mute, unmute, solo, unsolo (not only
+  toggle), set a fader to a level, connect or disconnect an input and an
+  output, and switch an input or output to another device. "While held"
+  restores everything it changed on release, except volume steps and device
+  changes. In the *Hotkeys* tab: **Add another action**; on the command
+  line: `mixercraft hotkey add F13 strip-mute 0 on --then "strip-mute 1
+  off"`. (#49)
+- Configuration schema 6: a shortcut's `action` became the list `actions`.
+  Older files are upgraded automatically; older engines cannot read schema 6
+  files.
+
+### Changed
+- While a volume shortcut is used in quick succession, the confirmation tone
+  plays at most four times a second instead of stuttering.
+- Removing an input or output removes only the actions that used it from a
+  shortcut, and the shortcut once none are left.
+
+### Fixed
+- A shortcut pressed again within 15 ms of its release was ignored.
+- Turning down a silent (-∞) fader with a shortcut raised it to -60 dB.
+- Editing a shortcut in the app changed a volume step the app does not
+  offer (set on the command line) to the nearest one it does.
+
 ## [0.3.2] - 2026-11-22
 
 0.3.1 was tagged but never published (a release mistake); 0.3.2 has the

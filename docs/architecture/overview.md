@@ -115,8 +115,9 @@ running when the window is closed. `mixercraft-hotkey` runs a thread with a
 Win32 message loop (`RegisterHotKey`, release detected by polling the key
 while it is held) and the engine forwards each press or release into the
 supervisor's request queue as `TriggerHotkey`. The supervisor runs the
-binding's action as an ordinary request (mute, solo or gain, ramped and
-persisted) and then asks the core for a confirmation tone (`chime.rs`) on
+binding's actions in order as ordinary requests (mute, solo, gain, route or
+device; ramped and persisted), remembers how to restore them in hold mode,
+and then asks the core for a confirmation tone (`chime.rs`) on
 the chosen bus, added after that bus's fader and meter. See
 [ADR 0011](../adr/0011-global-hotkeys.md).
 

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// The schema version written by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 /// Gate thresholds at or below this mean "gate off" (mirrors the engine).
 pub const GATE_OFF_DB: f32 = -80.0;
@@ -37,6 +37,9 @@ pub const MAX_BUSES: usize = 64;
 
 /// Maximum number of strips with an attached source (mirrors the engine).
 pub const MAX_STRIPS: usize = 64;
+
+/// Maximum number of actions one keyboard shortcut runs.
+pub const MAX_HOTKEY_ACTIONS: usize = 16;
 
 /// Errors raised while loading, validating or saving configuration.
 #[derive(Debug, thiserror::Error)]
@@ -376,6 +379,27 @@ impl HotkeysConfig {
     pub fn next_id(&self) -> u32 {
         self.bindings.iter().map(|b| b.id).max().unwrap_or(0) + 1
     }
+
+    /// Strip `i` was removed: drops the actions that used it (and shortcuts
+    /// left without any) and renumbers the others.
+    pub fn on_strip_removed(&mut self, i: u16) {
+        self.bindings.retain_mut(|b| {
+            b.actions.retain_mut(|a| !a.on_strip_removed(i));
+            !b.actions.is_empty()
+        });
+    }
+
+    /// Bus `id` was removed: drops the actions that used it (and shortcuts
+    /// left without any) and the confirmation tone on it.
+    pub fn on_bus_removed(&mut self, id: &str) {
+        self.bindings.retain_mut(|b| {
+            b.actions.retain(|a| a.bus() != Some(id));
+            !b.actions.is_empty()
+        });
+        if self.feedback_bus.as_deref() == Some(id) {
+            self.feedback_bus = None;
+        }
+    }
 }
 
 /// One global keyboard shortcut.
@@ -389,8 +413,9 @@ pub struct HotkeyBinding {
     /// Toggle on each press, or only while held.
     #[serde(default)]
     pub mode: HotkeyMode,
-    /// What the shortcut does.
-    pub action: HotkeyAction,
+    /// What the shortcut does: 1 to [`MAX_HOTKEY_ACTIONS`] actions, run in
+    /// this order at the same moment (schema 6; one `action` before).
+    pub actions: Vec<HotkeyAction>,
 }
 
 /// How a shortcut acts.
@@ -400,26 +425,85 @@ pub enum HotkeyMode {
     /// Each press switches (mute on, mute off).
     #[default]
     Toggle,
-    /// Switches while the key is held and back on release: push-to-talk on
-    /// a muted strip, push-to-mute on an open one. Gain steps ignore it.
+    /// Acts while the key is held and restores what it changed on release:
+    /// push-to-talk on a muted strip, push-to-mute on an open one. Gain
+    /// steps and device changes are not taken back.
     Hold,
 }
 
-/// What a shortcut does. Strips are addressed by position (0 = first), buses
-/// by id; removing a strip or bus updates or removes the bindings.
+/// How a shortcut changes something that is on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum HotkeySwitch {
+    /// To the other state.
+    #[default]
+    Toggle,
+    /// On (muted, soloed, connected), whatever it was.
+    On,
+    /// Off, whatever it was.
+    Off,
+}
+
+impl HotkeySwitch {
+    /// The state after switching from `current`.
+    #[must_use]
+    pub fn apply(self, current: bool) -> bool {
+        match self {
+            Self::Toggle => !current,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+
+    /// The switch that always leads to `state`.
+    #[must_use]
+    pub fn to(state: bool) -> Self {
+        if state { Self::On } else { Self::Off }
+    }
+}
+
+/// One thing a shortcut does. Strips are addressed by position (0 = first),
+/// buses by id; removing a strip or bus updates or removes the actions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum HotkeyAction {
-    /// Mute or unmute an input strip.
-    StripMute { strip: u16 },
-    /// Solo or unsolo an input strip.
-    StripSolo { strip: u16 },
+    /// Mute (`on`), unmute (`off`) or toggle an input strip.
+    StripMute {
+        strip: u16,
+        #[serde(default)]
+        switch: HotkeySwitch,
+    },
+    /// Solo, unsolo or toggle an input strip.
+    StripSolo {
+        strip: u16,
+        #[serde(default)]
+        switch: HotkeySwitch,
+    },
     /// Move a strip fader by `step_db` (±0.5 to ±24).
     StripGain { strip: u16, step_db: f32 },
-    /// Mute or unmute an output bus.
-    BusMute { bus: String },
+    /// Set a strip fader to `db`.
+    StripLevel { strip: u16, db: f32 },
+    /// Choose the device a strip records from.
+    StripDevice { strip: u16, source: Source },
+    /// Connect or disconnect a strip and a bus.
+    Route {
+        strip: u16,
+        bus: String,
+        #[serde(default)]
+        switch: HotkeySwitch,
+    },
+    /// Mute, unmute or toggle an output bus.
+    BusMute {
+        bus: String,
+        #[serde(default)]
+        switch: HotkeySwitch,
+    },
     /// Move a bus fader by `step_db`.
     BusGain { bus: String, step_db: f32 },
+    /// Set a bus fader to `db`.
+    BusLevel { bus: String, db: f32 },
+    /// Choose the device a bus plays on.
+    BusDevice { bus: String, sink: Sink },
 }
 
 impl HotkeyAction {
@@ -427,17 +511,39 @@ impl HotkeyAction {
     /// Returns `true` if the action referred to that strip (it is then
     /// meaningless and should be dropped).
     pub fn on_strip_removed(&mut self, i: u16) -> bool {
+        let Some(strip) = self.strip_mut() else { return false };
+        if *strip == i {
+            return true;
+        }
+        if *strip > i {
+            *strip -= 1;
+        }
+        false
+    }
+
+    fn strip_mut(&mut self) -> Option<&mut u16> {
         match self {
-            Self::StripMute { strip } | Self::StripSolo { strip } | Self::StripGain { strip, .. } => {
-                if *strip == i {
-                    return true;
-                }
-                if *strip > i {
-                    *strip -= 1;
-                }
-                false
-            }
-            Self::BusMute { .. } | Self::BusGain { .. } => false,
+            Self::StripMute { strip, .. }
+            | Self::StripSolo { strip, .. }
+            | Self::StripGain { strip, .. }
+            | Self::StripLevel { strip, .. }
+            | Self::StripDevice { strip, .. }
+            | Self::Route { strip, .. } => Some(strip),
+            Self::BusMute { .. } | Self::BusGain { .. } | Self::BusLevel { .. } | Self::BusDevice { .. } => None,
+        }
+    }
+
+    /// The strip position this action refers to, if any.
+    #[must_use]
+    pub fn strip(&self) -> Option<u16> {
+        match self {
+            Self::StripMute { strip, .. }
+            | Self::StripSolo { strip, .. }
+            | Self::StripGain { strip, .. }
+            | Self::StripLevel { strip, .. }
+            | Self::StripDevice { strip, .. }
+            | Self::Route { strip, .. } => Some(*strip),
+            Self::BusMute { .. } | Self::BusGain { .. } | Self::BusLevel { .. } | Self::BusDevice { .. } => None,
         }
     }
 
@@ -445,8 +551,32 @@ impl HotkeyAction {
     #[must_use]
     pub fn bus(&self) -> Option<&str> {
         match self {
-            Self::BusMute { bus } | Self::BusGain { bus, .. } => Some(bus),
-            _ => None,
+            Self::BusMute { bus, .. }
+            | Self::BusGain { bus, .. }
+            | Self::BusLevel { bus, .. }
+            | Self::BusDevice { bus, .. }
+            | Self::Route { bus, .. } => Some(bus),
+            Self::StripMute { .. }
+            | Self::StripSolo { .. }
+            | Self::StripGain { .. }
+            | Self::StripLevel { .. }
+            | Self::StripDevice { .. } => None,
+        }
+    }
+
+    /// Moves a fader by a step (repeats while a volume key is held).
+    #[must_use]
+    pub fn is_step(&self) -> bool {
+        matches!(self, Self::StripGain { .. } | Self::BusGain { .. })
+    }
+
+    fn values_ok(&self) -> bool {
+        match self {
+            Self::StripGain { step_db, .. } | Self::BusGain { step_db, .. } => {
+                step_db.is_finite() && (0.5..=24.0).contains(&step_db.abs())
+            }
+            Self::StripLevel { db, .. } | Self::BusLevel { db, .. } => check_gain(*db, "").is_ok(),
+            _ => true,
         }
     }
 }
@@ -567,16 +697,18 @@ impl Config {
             if !seen_keys.insert(combo) {
                 return invalid(format!("hotkey {combo} is bound twice"));
             }
-            let step_ok = |s: f32| s.is_finite() && (0.5..=24.0).contains(&s.abs());
-            let strip_ok = |s: u16| usize::from(s) < self.strips.len();
-            let ok = match &b.action {
-                HotkeyAction::StripMute { strip } | HotkeyAction::StripSolo { strip } => strip_ok(*strip),
-                HotkeyAction::StripGain { strip, step_db } => strip_ok(*strip) && step_ok(*step_db),
-                HotkeyAction::BusMute { bus } => bus_ids.contains(bus.as_str()),
-                HotkeyAction::BusGain { bus, step_db } => bus_ids.contains(bus.as_str()) && step_ok(*step_db),
-            };
-            if !ok {
-                return invalid(format!("hotkey {combo} refers to a missing strip or bus or has an invalid step"));
+            if b.actions.is_empty() || b.actions.len() > MAX_HOTKEY_ACTIONS {
+                return invalid(format!("hotkey {combo} needs 1 to {MAX_HOTKEY_ACTIONS} actions"));
+            }
+            for a in &b.actions {
+                let strip_ok = a.strip().is_none_or(|s| usize::from(s) < self.strips.len());
+                let bus_ok = a.bus().is_none_or(|id| bus_ids.contains(id));
+                if !(strip_ok && bus_ok) {
+                    return invalid(format!("hotkey {combo} refers to a missing strip or bus"));
+                }
+                if !a.values_ok() {
+                    return invalid(format!("hotkey {combo} has an invalid volume step or level"));
+                }
             }
         }
         Ok(())
@@ -630,6 +762,7 @@ pub fn migrate(doc: toml::Table) -> Result<toml::Table, ConfigError> {
         2 => migrate(migrate_2_to_3(doc)),
         3 => migrate(migrate_3_to_4(doc)),
         4 => migrate(migrate_4_to_5(doc)),
+        5 => migrate(migrate_5_to_6(doc)),
         _ => Ok(doc),
     }
 }
@@ -669,6 +802,21 @@ fn migrate_3_to_4(mut doc: toml::Table) -> toml::Table {
 /// the table, hence the bump.)
 fn migrate_4_to_5(mut doc: toml::Table) -> toml::Table {
     doc.insert("schema_version".into(), toml::Value::Integer(5));
+    doc
+}
+
+/// Schema 6 lets a shortcut run several actions: each binding's `action`
+/// table becomes the only entry of its `actions` array.
+fn migrate_5_to_6(mut doc: toml::Table) -> toml::Table {
+    let bindings = doc.get_mut("hotkeys").and_then(|h| h.get_mut("bindings")).and_then(toml::Value::as_array_mut);
+    for binding in bindings.into_iter().flatten() {
+        if let toml::Value::Table(b) = binding
+            && let Some(action) = b.remove("action")
+        {
+            b.insert("actions".into(), toml::Value::Array(vec![action]));
+        }
+    }
+    doc.insert("schema_version".into(), toml::Value::Integer(6));
     doc
 }
 
@@ -857,12 +1005,46 @@ comp_amount = 3.0",
     }
 
     #[test]
-    fn schema_4_documents_migrate_to_schema_5_without_hotkeys() {
+    fn schema_4_documents_migrate_without_hotkeys() {
         let v4 = EXAMPLE.replace("schema_version = 1", "schema_version = 4");
         let c = load_str(&v4).unwrap();
-        assert_eq!(c.schema_version, 5);
+        assert_eq!(c.schema_version, CURRENT_SCHEMA_VERSION);
         assert!(c.hotkeys.is_default());
         assert!(!c.to_toml().unwrap().contains("hotkeys"), "no shortcuts: nothing written");
+    }
+
+    #[test]
+    fn schema_5_hotkeys_get_a_list_of_actions() {
+        let v5 = format!(
+            "{}\n{}",
+            EXAMPLE.replace("schema_version = 1", "schema_version = 5"),
+            r#"
+[hotkeys]
+feedback_level_db = -20.0
+
+[[hotkeys.bindings]]
+id = 1
+keys = "Ctrl+Alt+M"
+mode = "toggle"
+
+[hotkeys.bindings.action]
+kind = "strip-mute"
+strip = 0
+
+[[hotkeys.bindings]]
+id = 2
+keys = "F13"
+mode = "hold"
+action = { kind = "bus-gain", bus = "B1", step_db = -3.0 }
+"#
+        );
+        let c = load_str(&v5).unwrap();
+        assert_eq!(c.schema_version, CURRENT_SCHEMA_VERSION);
+        let b = &c.hotkeys.bindings;
+        assert_eq!(b[0].actions, [HotkeyAction::StripMute { strip: 0, switch: HotkeySwitch::Toggle }]);
+        assert_eq!((b[1].id, b[1].mode), (2, HotkeyMode::Hold));
+        assert_eq!(b[1].actions, [HotkeyAction::BusGain { bus: "B1".into(), step_db: -3.0 }]);
+        assert_eq!(load_str(&c.to_toml().unwrap()).unwrap(), c);
     }
 
     fn with_hotkeys() -> Config {
@@ -875,19 +1057,31 @@ comp_amount = 3.0",
                     id: 1,
                     keys: "Ctrl+Alt+M".into(),
                     mode: HotkeyMode::Toggle,
-                    action: HotkeyAction::StripMute { strip: 0 },
+                    actions: vec![HotkeyAction::StripMute { strip: 0, switch: HotkeySwitch::Toggle }],
                 },
                 HotkeyBinding {
                     id: 4,
                     keys: "F13".into(),
                     mode: HotkeyMode::Hold,
-                    action: HotkeyAction::StripMute { strip: 1 },
+                    actions: vec![
+                        HotkeyAction::StripMute { strip: 1, switch: HotkeySwitch::On },
+                        HotkeyAction::StripSolo { strip: 0, switch: HotkeySwitch::Off },
+                        HotkeyAction::StripLevel { strip: 0, db: -12.0 },
+                        HotkeyAction::StripDevice { strip: 1, source: Source::DefaultInput },
+                        HotkeyAction::Route { strip: 0, bus: "B1".into(), switch: HotkeySwitch::On },
+                        HotkeyAction::BusMute { bus: "A1".into(), switch: HotkeySwitch::Off },
+                        HotkeyAction::BusLevel { bus: "A1".into(), db: 0.0 },
+                        HotkeyAction::BusDevice {
+                            bus: "B1".into(),
+                            sink: Sink::Device(DeviceRef { id: Some("x".into()), name: Some("Headphones".into()) }),
+                        },
+                    ],
                 },
                 HotkeyBinding {
                     id: 2,
                     keys: "Ctrl+Shift+Down".into(),
                     mode: HotkeyMode::Toggle,
-                    action: HotkeyAction::BusGain { bus: "B1".into(), step_db: -3.0 },
+                    actions: vec![HotkeyAction::BusGain { bus: "B1".into(), step_db: -3.0 }],
                 },
             ],
         };
@@ -913,9 +1107,20 @@ comp_amount = 3.0",
         assert!(bad(&|c| c.hotkeys.bindings[1].keys = "Ctrl+Hyper".into()), "unknown key");
         assert!(bad(&|c| c.hotkeys.bindings[1].keys = "alt+ctrl+m".into()), "same combo twice");
         assert!(bad(&|c| c.hotkeys.bindings[1].id = 1), "duplicate id");
-        assert!(bad(&|c| c.hotkeys.bindings[0].action = HotkeyAction::StripSolo { strip: 9 }), "missing strip");
-        assert!(bad(&|c| c.hotkeys.bindings[2].action = HotkeyAction::BusMute { bus: "Z".into() }), "missing bus");
-        assert!(bad(&|c| c.hotkeys.bindings[2].action = HotkeyAction::BusGain { bus: "A1".into(), step_db: 0.0 }));
+        let bad_action = |a: HotkeyAction| bad(&|c| c.hotkeys.bindings[1].actions.push(a.clone()));
+        let switch = HotkeySwitch::Toggle;
+        assert!(bad_action(HotkeyAction::StripSolo { strip: 9, switch }), "missing strip");
+        assert!(bad_action(HotkeyAction::BusMute { bus: "Z".into(), switch }), "missing bus");
+        assert!(bad_action(HotkeyAction::Route { strip: 0, bus: "Z".into(), switch }), "missing bus of a route");
+        assert!(bad_action(HotkeyAction::Route { strip: 9, bus: "A1".into(), switch }), "missing strip of a route");
+        assert!(bad_action(HotkeyAction::BusGain { bus: "A1".into(), step_db: 0.0 }));
+        assert!(bad_action(HotkeyAction::StripLevel { strip: 0, db: 40.0 }));
+        assert!(bad_action(HotkeyAction::StripLevel { strip: 0, db: f32::NAN }));
+        assert!(bad(&|c| c.hotkeys.bindings[0].actions.clear()), "nothing to do");
+        assert!(bad(&|c| {
+            let a = c.hotkeys.bindings[0].actions[0].clone();
+            c.hotkeys.bindings[0].actions = vec![a; MAX_HOTKEY_ACTIONS + 1];
+        }));
         assert!(bad(&|c| c.hotkeys.feedback_bus = Some("Z".into())));
         assert!(bad(&|c| c.hotkeys.feedback_level_db = 0.0));
     }
@@ -927,7 +1132,23 @@ comp_amount = 3.0",
         assert_eq!(a, HotkeyAction::StripGain { strip: 2, step_db: 1.0 });
         assert!(!a.on_strip_removed(5));
         assert!(a.on_strip_removed(2), "its own strip went away");
-        assert!(!HotkeyAction::BusMute { bus: "A1".into() }.on_strip_removed(0));
+        assert!(!HotkeyAction::BusMute { bus: "A1".into(), switch: HotkeySwitch::On }.on_strip_removed(0));
+    }
+
+    #[test]
+    fn removals_drop_only_the_actions_concerned() {
+        let mut h = with_hotkeys().hotkeys;
+        h.on_strip_removed(0);
+        assert_eq!(h.bindings.iter().map(|b| b.id).collect::<Vec<_>>(), [4, 2], "id 1 had no other action");
+        assert_eq!(h.bindings[0].actions.len(), 5);
+        assert_eq!(h.bindings[0].actions[0], HotkeyAction::StripMute { strip: 0, switch: HotkeySwitch::On });
+        h.on_bus_removed("B1");
+        assert_eq!(h.bindings.iter().map(|b| b.id).collect::<Vec<_>>(), [4]);
+        assert_eq!(h.bindings[0].actions.len(), 4);
+        assert_eq!(h.feedback_bus.as_deref(), Some("A1"));
+        h.on_bus_removed("A1");
+        assert_eq!(h.feedback_bus, None);
+        assert_eq!(h.bindings[0].actions.len(), 2);
     }
 
     #[test]

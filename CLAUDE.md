@@ -15,7 +15,7 @@ distribution, updates 9. Extensibility.
   FIFOs, processing cycle, strip FX/noise suppression, bus keep-awake.
 * `crates/mixercraft-denoise` — vendored RNNoise port (nnnoiseless 0.5.2,
   BSD-3) with allocation-free FFTs; keep it close to upstream.
-* `crates/mixercraft-config` — TOML schema v5, migrations, atomic saves.
+* `crates/mixercraft-config` — TOML schema v6, migrations, atomic saves.
 * `crates/mixercraft-ipc` — NDJSON protocol v1, local socket transport.
 * `crates/mixercraft-platform` — capability model + cpal device I/O +
   virtual devices (`virtual_dev`, ids `virtual:<name>`; Linux: PipeWire

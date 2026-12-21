@@ -1,7 +1,7 @@
 # ADR 0011: Global hotkeys in the engine
 
 Status: Accepted (Windows implemented; Linux and macOS planned)
-Date: 2026-11-21
+Date: 2026-11-21, amended 2026-12-21 (volume and media keys, several actions)
 
 ## Context
 
@@ -51,6 +51,38 @@ MixerCraft's GUI often runs hidden in the tray or not at all; the engine
 6. IPC (protocol v1, additive): `SetHotkey`, `RemoveHotkey`,
    `SetHotkeyFeedback`, `TriggerHotkey`; `EngineStatus.hotkeys` (`None` from
    older engines) reports per binding whether it is registered or why not.
+
+## Amendment 2026-12-21: volume knobs and several actions (issue #49)
+
+1. **Volume and media keys** are ordinary keys of the model and may be bound
+   alone. `RegisterHotKey` consumes them like any other key: the Windows
+   volume does not change while `VolumeDown` is bound (measured). There is no
+   pass-through option: passing keys on needs the low-level hook rejected
+   below. Users who want both bind the key with a modifier (`Ctrl+VolumeUp`).
+2. **Knobs and encoders** send one key press per step, faster than the 15 ms
+   release poll. With `MOD_NOREPEAT` every `WM_HOTKEY` is a new press, so one
+   that arrives while the key counts as held is reported as release and press
+   instead of being dropped. Volume up/down bindings that only step faders
+   are registered with auto-repeat, so a held volume key keeps going; nothing
+   else repeats (toggles would flicker, a held `Ctrl+Up` would run to +12 dB).
+   No acceleration setting: a knob turned faster already sends more steps,
+   and the step size is configurable.
+3. **Several actions** (config schema 6, `actions = [...]`, at most 16), run
+   in order within one supervisor request, so they reach the audio thread
+   together. They stop at the first failure: unmuting B after muting A failed
+   would leave both open. No delay between actions: nothing in the engine
+   needs one, and it would only lengthen the moment both are open or closed.
+4. **Explicit operations**: `switch` = `toggle` (default), `on` or `off` for
+   mute, solo and the new `route`; `strip-level`/`bus-level` set a fader;
+   `strip-device`/`bus-device` choose a device (a device already in use is
+   not reopened).
+5. **Hold** remembers, per changed thing, the explicit action that restores
+   it, and runs those in reverse on release. Restores follow removed strips
+   and buses. Steps and device changes are not taken back.
+6. **IPC** stays additive: `Hotkey.more_actions` and `switch` are omitted
+   when unused, and `HotkeysStatus.multi_action` tells clients that the
+   engine understands them; the app and the CLI refuse to send such a
+   shortcut to an older engine, which would silently ignore the additions.
 
 ## Consequences
 
