@@ -354,7 +354,15 @@ pub fn verify_file(path: &Path, sha256: &str, size: u64) -> Result<(), UpdateErr
 pub fn sha256_file(path: &Path) -> Result<String, UpdateError> {
     let mut file = File::open(path).map_err(io_err(format!("cannot read {}", path.display())))?;
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher).map_err(io_err(format!("cannot read {}", path.display())))?;
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_err(format!("cannot read {}", path.display()))(e)),
+        }
+    }
     Ok(hex(&hasher.finalize()))
 }
 
@@ -376,10 +384,16 @@ fn open(url: &str, body_timeout: Duration) -> Result<(Box<dyn Read + Send>, Opti
         return Err(UpdateError::InsecureUrl(url.to_owned()));
     }
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    #[expect(
+        deprecated,
+        reason = "ring has no post-quantum key exchange; aws-lc-rs would need a C toolchain, \
+                  and downloads are checked against their SHA-256 anyway"
+    )]
+    let crypto = rustls::crypto::ring::default_provider();
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         .root_certs(RootCerts::PlatformVerifier)
-        .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(crypto))
         .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls)
